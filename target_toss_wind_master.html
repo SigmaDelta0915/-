@@ -1,0 +1,1080 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>TARGET TOSS: WIND MASTER</title>
+
+<!-- Playgama Bridge SDK (required by platform spec) -->
+<script src="https://cdn.jsdelivr.net/npm/@playgama/bridge-ts@latest/dist/browser.min.js"></script>
+
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #05070f;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  #gameCanvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    background: #0d1b2e;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+
+<script>
+/* =========================================================
+   バランス調整用変数（ゲームシステムに影響します）
+   ========================================================= */
+const START_LIVES          = 3;     // 開始時のライフ（持ち球）数
+const HIT_SCORE             = 10;    // マト命中時の基本スコア
+const BULLSEYE_SCORE        = 50;    // 中心（ブルズアイ）命中時のスコア
+const COMBO_MAX_MULTIPLIER  = 5;     // コンボによるスコア倍率の上限（x1〜x5）
+
+const MIN_FLICK_SPEED       = 350;   // フリックとして認識する最低速度（px/秒）。これ未満は「投げていない」扱い
+const FLIGHT_SPEED_BASE     = 0.9;   // フリック速度1000px/秒あたりの飛行進行速度（大きいほど早くマトに届く）
+const FLIGHT_SPEED_MAX      = 2.6;   // 飛行進行速度の上限（速すぎる暴投を防ぐ）
+const LATERAL_SENSITIVITY   = 0.85;  // 横方向のフリック成分がボールの軌道に与える影響度
+
+const WIND_MAX_STRENGTH     = 6;     // 風の最大強さ（m/s換算の表示値）
+const WIND_INFLUENCE        = 46;    // 風がボールを横に押し流す強さ（px/秒相当）
+const WIND_CHANGE_MIN_FRAMES = 180;  // 風向き・風速が変化するまでの最短フレーム数
+const WIND_CHANGE_MAX_FRAMES = 320;  // 風向き・風速が変化するまでの最長フレーム数
+
+const TARGET_OSCILLATION_SPEED = 0.028; // マトが左右に揺れる速さ
+const TARGET_OSCILLATION_RANGE = 0.30;  // マトが左右に動く範囲（画面幅に対する割合）
+const TARGET_RADIUS_RATIO      = 0.11;  // マトの半径（画面幅に対する割合）
+const BULLSEYE_RATIO           = 0.32;  // マト半径に対するブルズアイ（中心）の割合
+
+/* =========================================================
+   見た目調整用変数（ゲームバランスには影響しません）
+   ========================================================= */
+const STAR_COUNT           = 90;   // 背景の星の数
+const LIGHT_COUNT          = 15;   // 上部イルミネーションの電球数
+const WIND_PARTICLE_COUNT  = 24;   // 風を可視化する流れ線の数
+const TRAIL_MAX            = 10;   // ボールの軌跡の長さ
+const CONFETTI_COUNT       = 30;   // ブルズアイ時の紙吹雪の数
+const SHAKE_DURATION       = 14;   // ミス時の画面シェイク時間（フレーム）
+const SHAKE_MAGNITUDE      = 9;    // ミス時の画面シェイク幅（px）
+/* ========================================================= */
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+let W = 0, H = 0, DPR = 1;
+
+// ---------- ゲーム状態（resize より前に宣言） ----------
+const STATE = { TITLE: 'title', PLAYING: 'playing', GAMEOVER: 'gameover' };
+let state = STATE.TITLE;
+let paused = false;
+
+// ---------- 装飾用データ（resize より前に宣言） ----------
+let stars = [];
+let lights = [];
+let windParticles = [];
+
+function generateDecor() {
+  stars = [];
+  for (let i = 0; i < STAR_COUNT; i++) {
+    stars.push({
+      x: Math.random() * W,
+      y: Math.random() * H * 0.55,
+      r: 0.6 + Math.random() * 1.6,
+      seed: Math.random() * 1000,
+      speed: 0.02 + Math.random() * 0.04
+    });
+  }
+
+  lights = [];
+  const palette = ['#ff5e7a', '#ffd166', '#6fe3ff', '#8bff9e', '#ff9f6f'];
+  for (let i = 0; i < LIGHT_COUNT; i++) {
+    const t = i / (LIGHT_COUNT - 1);
+    lights.push({
+      t,
+      color: palette[i % palette.length],
+      seed: Math.random() * 1000
+    });
+  }
+
+  windParticles = [];
+  for (let i = 0; i < WIND_PARTICLE_COUNT; i++) {
+    windParticles.push({
+      x: Math.random() * W,
+      y: H * 0.22 + Math.random() * H * 0.5,
+      len: 14 + Math.random() * 22,
+      offset: Math.random() * 1000
+    });
+  }
+}
+
+function resizeCanvas() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  generateDecor();
+}
+window.addEventListener('resize', resizeCanvas);
+window.addEventListener('orientationchange', resizeCanvas);
+resizeCanvas();
+
+let score = 0;
+let bestScore = 0;
+let lives = START_LIVES;
+let combo = 0;
+
+let frame = 0;
+let gameOverFrame = -999;
+
+// 風
+let windSpeed = 0;           // 現在の風速（負=左、正=右）
+let windTimer = 0;
+let windChangeAt = 200;
+
+// マト
+let target = { xFrac: 0, phase: 0 };
+
+// ボール
+const BALL_STATE = { IDLE: 'idle', FLYING: 'flying', RESULT: 'result' };
+let ball = {
+  state: BALL_STATE.IDLE,
+  x: 0, y: 0,
+  lateral: 0,      // 現在の横方向オフセット(px)
+  progress: 0,     // 0(手前) -> 1(マト到達)
+  flightSpeed: 0,
+  lateralVel: 0,   // フリックの横成分から来る速度
+  resultTimer: 0,
+};
+let ballTrail = [];
+
+// 演出テキスト（GREAT! / MISS 等）
+let popText = null; // {text, x, y, life, maxLife, color}
+let confetti = [];
+let shakeTimer = 0;
+
+// フリック検出用サンプル
+let dragSamples = [];
+let isDragging = false;
+
+function resetRound() {
+  score = 0;
+  lives = START_LIVES;
+  combo = 0;
+  frame = 0;
+  windSpeed = (Math.random() * 2 - 1) * WIND_MAX_STRENGTH * 0.5;
+  windTimer = 0;
+  scheduleWindChange();
+  target.xFrac = 0;
+  target.phase = Math.random() * Math.PI * 2;
+  resetBall();
+  popText = null;
+  confetti = [];
+  shakeTimer = 0;
+}
+
+function resetBall() {
+  ball.state = BALL_STATE.IDLE;
+  ball.progress = 0;
+  ball.lateral = 0;
+  ball.flightSpeed = 0;
+  ball.lateralVel = 0;
+  ball.resultTimer = 0;
+  ballTrail = [];
+}
+
+function scheduleWindChange() {
+  windChangeAt = WIND_CHANGE_MIN_FRAMES + Math.random() * (WIND_CHANGE_MAX_FRAMES - WIND_CHANGE_MIN_FRAMES);
+}
+
+resetRound();
+
+// ---------- レイアウト補助 ----------
+function anchorPos() {
+  return { x: W / 2, y: H * 0.86 };
+}
+function targetScreenPos() {
+  const range = W * TARGET_OSCILLATION_RANGE;
+  const x = W / 2 + Math.sin(target.phase) * range + target.xFrac;
+  const y = H * 0.16;
+  return { x, y };
+}
+function targetRadiusPx() {
+  return W * TARGET_RADIUS_RATIO;
+}
+
+// ---------- 入力処理 ----------
+function toLocal(e) {
+  const rect = canvas.getBoundingClientRect();
+  const cx = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
+  const cy = (e.touches ? e.touches[0].clientY : e.clientY) - rect.top;
+  return { x: cx, y: cy };
+}
+
+function onPointerDown(e) {
+  const p = toLocal(e);
+
+  if (state === STATE.TITLE) {
+    beginPlay();
+    return;
+  }
+  if (state === STATE.GAMEOVER) {
+    if (frame - gameOverFrame > 8) beginPlay();
+    return;
+  }
+  if (state !== STATE.PLAYING || ball.state !== BALL_STATE.IDLE) return;
+
+  const a = anchorPos();
+  const dist = Math.hypot(p.x - a.x, p.y - a.y);
+  if (dist < W * 0.14) {
+    isDragging = true;
+    dragSamples = [{ x: p.x, y: p.y, t: performance.now() }];
+  }
+}
+
+function onPointerMove(e) {
+  if (!isDragging) return;
+  const p = toLocal(e);
+  const now = performance.now();
+  dragSamples.push({ x: p.x, y: p.y, t: now });
+  while (dragSamples.length > 2 && now - dragSamples[0].t > 120) {
+    dragSamples.shift();
+  }
+}
+
+function onPointerUp(e) {
+  if (!isDragging) return;
+  isDragging = false;
+  if (dragSamples.length < 2) return;
+
+  const first = dragSamples[0];
+  const last = dragSamples[dragSamples.length - 1];
+  const dt = Math.max(1, last.t - first.t) / 1000;
+  const dx = last.x - first.x;
+  const dy = last.y - first.y;
+
+  const vx = dx / dt;
+  const vy = dy / dt;
+  const speed = Math.hypot(vx, vy);
+
+  // 上方向へのフリック（画面奥へ投げる動き）でなければ不発として無視
+  if (vy > -MIN_FLICK_SPEED * 0.3 || speed < MIN_FLICK_SPEED) {
+    dragSamples = [];
+    return;
+  }
+
+  launchBall(vx, speed);
+  dragSamples = [];
+}
+
+canvas.addEventListener('pointerdown', (e) => { e.preventDefault(); onPointerDown(e); });
+canvas.addEventListener('pointermove', (e) => { e.preventDefault(); onPointerMove(e); });
+window.addEventListener('pointerup', onPointerUp);
+window.addEventListener('pointercancel', () => { isDragging = false; dragSamples = []; });
+
+function beginPlay() {
+  resetRound();
+  state = STATE.PLAYING;
+  // ② ゲームプレイ可能通知（必須 / YouTube Playables）
+  window.parent.postMessage({ type: 'gameReady' }, '*');
+}
+
+function launchBall(vx, speed) {
+  ball.state = BALL_STATE.FLYING;
+  ball.progress = 0;
+  ball.lateral = 0;
+  ball.flightSpeed = Math.min(FLIGHT_SPEED_MAX, (speed / 1000) * FLIGHT_SPEED_BASE) / 60; // per-frame
+  ball.lateralVel = (vx / 1000) * LATERAL_SENSITIVITY * 60; // px/sec相当
+  ballTrail = [];
+}
+
+// ---------- タブ切り替え時のポーズ処理 ----------
+document.addEventListener('visibilitychange', () => {
+  paused = document.hidden;
+  if (!paused) lastTime = performance.now();
+});
+
+// ---------- 演出：紙吹雪・シェイク ----------
+function spawnConfetti(x, y) {
+  const palette = ['#ffca28', '#ff5e7a', '#6fe3ff', '#8bff9e', '#ffffff'];
+  for (let i = 0; i < CONFETTI_COUNT; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 1.5 + Math.random() * 4.5;
+    confetti.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 1.5,
+      life: 40 + Math.random() * 20,
+      maxLife: 60,
+      size: 3 + Math.random() * 4,
+      color: palette[Math.floor(Math.random() * palette.length)],
+      rot: Math.random() * Math.PI,
+      rotSpeed: (Math.random() - 0.5) * 0.3
+    });
+  }
+}
+
+function updateConfetti() {
+  for (let i = confetti.length - 1; i >= 0; i--) {
+    const c = confetti[i];
+    c.x += c.vx;
+    c.y += c.vy;
+    c.vy += 0.13;
+    c.rot += c.rotSpeed;
+    c.life--;
+    if (c.life <= 0) confetti.splice(i, 1);
+  }
+}
+
+function triggerShake() {
+  shakeTimer = SHAKE_DURATION;
+}
+
+// ---------- 更新処理 ----------
+function update() {
+  frame++;
+
+  if (shakeTimer > 0) shakeTimer--;
+  updateConfetti();
+
+  if (state !== STATE.PLAYING) return;
+
+  target.phase += TARGET_OSCILLATION_SPEED;
+
+  // 風の更新
+  windTimer++;
+  if (windTimer >= windChangeAt) {
+    windTimer = 0;
+    scheduleWindChange();
+    windSpeed = (Math.random() * 2 - 1) * WIND_MAX_STRENGTH;
+  }
+
+  // 風の可視化パーティクル移動
+  windParticles.forEach(p => {
+    p.x += windSpeed * 1.4;
+    if (windSpeed >= 0 && p.x > W + 30) p.x = -30;
+    if (windSpeed < 0 && p.x < -30) p.x = W + 30;
+  });
+
+  if (ball.state === BALL_STATE.FLYING) {
+    ball.progress += ball.flightSpeed;
+    const lateralStep = (ball.lateralVel + windSpeed * WIND_INFLUENCE) / 60;
+    ball.lateral += lateralStep;
+
+    const anchor = anchorPos();
+    const tPos = targetScreenPos();
+    const bx = anchor.x + ball.lateral;
+    const by = anchor.y + (tPos.y - anchor.y) * ball.progress;
+    ballTrail.push({ x: bx, y: by, scale: 1 - ball.progress * 0.68 });
+    if (ballTrail.length > TRAIL_MAX) ballTrail.shift();
+
+    if (ball.progress >= 1) {
+      ball.progress = 1;
+      resolveThrow();
+    }
+  } else if (ball.state === BALL_STATE.RESULT) {
+    ball.resultTimer++;
+    if (ball.resultTimer > 34) {
+      resetBall();
+    }
+  }
+
+  if (popText) {
+    popText.life--;
+    if (popText.life <= 0) popText = null;
+  }
+}
+
+function resolveThrow() {
+  const tPos = targetScreenPos();
+  const anchor = anchorPos();
+  const ballX = anchor.x + ball.lateral;
+  const r = targetRadiusPx();
+  const dist = Math.abs(ballX - tPos.x);
+
+  if (dist <= r) {
+    combo = Math.min(COMBO_MAX_MULTIPLIER, combo + 1);
+    const isBullseye = dist <= r * BULLSEYE_RATIO;
+    const gained = (isBullseye ? BULLSEYE_SCORE : HIT_SCORE) * combo;
+    score += gained;
+    if (score > bestScore) bestScore = score;
+    showPop(isBullseye ? 'GREAT!' : 'HIT!', tPos.x, tPos.y, isBullseye ? '#ffca28' : '#66ff99');
+    if (isBullseye) spawnConfetti(tPos.x, tPos.y);
+  } else {
+    combo = 0;
+    lives--;
+    showPop('MISS', tPos.x, tPos.y, '#ff5252');
+    triggerShake();
+    if (lives <= 0) {
+      triggerGameOver();
+      return;
+    }
+  }
+
+  ball.state = BALL_STATE.RESULT;
+  ball.resultTimer = 0;
+}
+
+function showPop(text, x, y, color) {
+  popText = { text, x, y, life: 40, maxLife: 40, color };
+}
+
+function triggerGameOver() {
+  state = STATE.GAMEOVER;
+  gameOverFrame = frame;
+  // ③ スコア送信（必須 / YouTube Playables）
+  window.parent.postMessage({ type: 'sendScore', score: score }, '*');
+}
+
+// ---------- 描画処理 ----------
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawSky() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, '#0b1130');
+  grad.addColorStop(0.45, '#1b2450');
+  grad.addColorStop(0.75, '#3a2a5c');
+  grad.addColorStop(1, '#5a3560');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // 星
+  stars.forEach(s => {
+    const tw = 0.55 + 0.45 * Math.sin(frame * s.speed + s.seed);
+    ctx.globalAlpha = tw;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+
+  // 遠景のテントシルエット
+  ctx.fillStyle = 'rgba(5,8,20,0.55)';
+  const tentCount = 6;
+  const tentW = W / tentCount;
+  for (let i = 0; i < tentCount; i++) {
+    const bx = i * tentW;
+    const peakH = H * (0.1 + (i % 2) * 0.03);
+    ctx.beginPath();
+    ctx.moveTo(bx, H * 0.24);
+    ctx.lineTo(bx + tentW * 0.5, H * 0.24 - peakH);
+    ctx.lineTo(bx + tentW, H * 0.24);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function drawStringLights() {
+  const topY = H * 0.02;
+  const sag = H * 0.05;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i <= 40; i++) {
+    const t = i / 40;
+    const x = t * W;
+    const y = topY + sag * 4 * t * (1 - t);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  lights.forEach(l => {
+    const x = l.t * W;
+    const y = topY + sag * 4 * l.t * (1 - l.t);
+    const tw = 0.6 + 0.4 * Math.sin(frame * 0.05 + l.seed);
+    ctx.globalAlpha = tw;
+    ctx.beginPath();
+    ctx.fillStyle = l.color;
+    ctx.shadowColor = l.color;
+    ctx.shadowBlur = 10;
+    ctx.arc(x, y, H * 0.008, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  });
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function drawSpotlight() {
+  const tPos = targetScreenPos();
+  const grad = ctx.createRadialGradient(tPos.x, tPos.y, 10, tPos.x, tPos.y, W * 0.55);
+  grad.addColorStop(0, 'rgba(255,255,235,0.16)');
+  grad.addColorStop(1, 'rgba(255,255,235,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawLane() {
+  const anchor = anchorPos();
+  const tPos = { x: W / 2, y: H * 0.16 };
+  const laneTopHalf = W * 0.16;
+  const laneBottomHalf = W * 0.42;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(anchor.x - laneBottomHalf, H);
+  ctx.lineTo(tPos.x - laneTopHalf, tPos.y);
+  ctx.lineTo(tPos.x + laneTopHalf, tPos.y);
+  ctx.lineTo(anchor.x + laneBottomHalf, H);
+  ctx.closePath();
+  ctx.clip();
+
+  const floorGrad = ctx.createLinearGradient(0, tPos.y, 0, H);
+  floorGrad.addColorStop(0, '#7a5335');
+  floorGrad.addColorStop(1, '#3c2a1c');
+  ctx.fillStyle = floorGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // 木の板の縞
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)';
+  ctx.lineWidth = 2;
+  const planks = 10;
+  for (let i = 1; i < planks; i++) {
+    const tt = i / planks;
+    const y = tPos.y + (H - tPos.y) * (tt * tt);
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(W, y);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // レーンの縁取り（手すり風）
+  ctx.strokeStyle = 'rgba(255, 214, 140, 0.55)';
+  ctx.lineWidth = 3;
+  for (let i = -1; i <= 1; i += 2) {
+    ctx.beginPath();
+    ctx.moveTo(anchor.x + i * laneBottomHalf, H);
+    ctx.lineTo(tPos.x + i * laneTopHalf, tPos.y);
+    ctx.stroke();
+  }
+}
+
+function drawWindParticles() {
+  const alpha = Math.min(1, Math.abs(windSpeed) / WIND_MAX_STRENGTH) * 0.5;
+  if (alpha <= 0.02) return;
+  ctx.save();
+  ctx.strokeStyle = `rgba(255,255,255,${alpha})`;
+  ctx.lineWidth = 2;
+  windParticles.forEach(p => {
+    const dir = windSpeed >= 0 ? 1 : -1;
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+    ctx.lineTo(p.x - p.len * dir, p.y);
+    ctx.stroke();
+  });
+  ctx.restore();
+}
+
+function drawBackground() {
+  drawSky();
+  drawStringLights();
+  drawLane();
+  drawSpotlight();
+  drawWindParticles();
+}
+
+function drawWindIndicator() {
+  const panelW = W * 0.42;
+  const panelH = H * 0.075;
+  const x = W / 2 - panelW / 2;
+  const y = H * 0.015;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(10,15,30,0.55)';
+  roundRect(x, y, panelW, panelH, panelH / 2);
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(127,220,255,0.4)';
+  roundRect(x, y, panelW, panelH, panelH / 2);
+  ctx.stroke();
+
+  const speedAbs = Math.abs(windSpeed).toFixed(1);
+  const dirRight = windSpeed >= 0;
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = 'rgba(255,255,255,0.75)';
+  ctx.font = `bold ${Math.floor(H * 0.018)}px Arial, sans-serif`;
+  ctx.fillText('WIND', W / 2, y + panelH * 0.36);
+
+  ctx.font = `bold ${Math.floor(H * 0.03)}px Arial, sans-serif`;
+  ctx.fillStyle = '#7fdcff';
+
+  // 風向きフラッグ（アイコン）
+  const flagX = W / 2 - panelW * 0.28;
+  const flagBaseY = y + panelH * 0.5;
+  const wave = Math.sin(frame * 0.2) * 3 * Math.min(1, Math.abs(windSpeed) / WIND_MAX_STRENGTH + 0.2);
+  ctx.strokeStyle = '#cfe8ff';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(flagX, flagBaseY - 10);
+  ctx.lineTo(flagX, flagBaseY + 10);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.fillStyle = dirRight ? '#66ff99' : '#ff8a65';
+  const fx = dirRight ? 1 : -1;
+  ctx.moveTo(flagX, flagBaseY - 9);
+  ctx.lineTo(flagX + 12 * fx, flagBaseY - 6 + wave * 0.3);
+  ctx.lineTo(flagX, flagBaseY - 1);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#eaf7ff';
+  ctx.fillText(`${speedAbs} m/s`, W / 2 + panelW * 0.08, y + panelH * 0.66);
+  ctx.restore();
+}
+
+function drawTarget() {
+  const p = targetScreenPos();
+  const r = targetRadiusPx();
+
+  // 支柱
+  ctx.save();
+  ctx.strokeStyle = '#5a4632';
+  ctx.lineWidth = Math.max(3, r * 0.12);
+  ctx.beginPath();
+  ctx.moveTo(p.x, p.y + r * 0.85);
+  ctx.lineTo(p.x, p.y + r * 2.2);
+  ctx.stroke();
+  ctx.restore();
+
+  // 後方グロー
+  const glow = ctx.createRadialGradient(p.x, p.y, r * 0.2, p.x, p.y, r * 1.6);
+  glow.addColorStop(0, 'rgba(255,220,150,0.35)');
+  glow.addColorStop(1, 'rgba(255,220,150,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r * 1.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  const rings = [
+    { ratio: 1.0, color: '#d32f2f' },
+    { ratio: 0.72, color: '#fdfdfd' },
+    { ratio: 0.46, color: '#d32f2f' },
+    { ratio: BULLSEYE_RATIO, color: '#ffca28' },
+  ];
+
+  rings.forEach(ring => {
+    ctx.beginPath();
+    ctx.fillStyle = ring.color;
+    ctx.arc(p.x, p.y, r * ring.ratio, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  ctx.beginPath();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+  ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 光沢ハイライト
+  ctx.beginPath();
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.ellipse(p.x - r * 0.32, p.y - r * 0.38, r * 0.42, r * 0.22, -0.5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawBallTrail() {
+  for (let i = 0; i < ballTrail.length; i++) {
+    const t = ballTrail[i];
+    const a = (i / ballTrail.length) * 0.35;
+    const r = W * 0.045 * t.scale * 0.7;
+    ctx.beginPath();
+    ctx.fillStyle = `rgba(255, 214, 120, ${a})`;
+    ctx.arc(t.x, t.y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawBall() {
+  const anchor = anchorPos();
+  let x, y, scale;
+
+  if (ball.state === BALL_STATE.IDLE) {
+    x = anchor.x;
+    y = anchor.y;
+    scale = 1;
+  } else {
+    const tPos = targetScreenPos();
+    const prog = ball.progress;
+    x = anchor.x + ball.lateral;
+    y = anchor.y + (tPos.y - anchor.y) * prog;
+    scale = 1 - prog * 0.68;
+  }
+
+  const r = W * 0.045 * scale;
+
+  // 影
+  ctx.beginPath();
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.ellipse(x, y + r * 0.8, r * 0.9, r * 0.3, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const grad = ctx.createRadialGradient(x - r * 0.32, y - r * 0.34, r * 0.1, x, y, r);
+  grad.addColorStop(0, '#fffde7');
+  grad.addColorStop(0.45, '#ffd54f');
+  grad.addColorStop(1, '#e65100');
+  ctx.beginPath();
+  ctx.fillStyle = grad;
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = Math.max(1, r * 0.06);
+  ctx.strokeStyle = 'rgba(191, 84, 0, 0.8)';
+  ctx.stroke();
+
+  // ハイライト
+  ctx.beginPath();
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.ellipse(x - r * 0.32, y - r * 0.32, r * 0.28, r * 0.16, -0.5, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawAimGuide() {
+  if (!isDragging || dragSamples.length < 2) return;
+  const anchor = anchorPos();
+  const last = dragSamples[dragSamples.length - 1];
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 3;
+  ctx.setLineDash([7, 7]);
+  ctx.beginPath();
+  ctx.moveTo(anchor.x, anchor.y);
+  ctx.lineTo(last.x, last.y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const dx = last.x - anchor.x;
+  const dy = last.y - anchor.y;
+  const ang = Math.atan2(dy, dx);
+  ctx.save();
+  ctx.translate(last.x, last.y);
+  ctx.rotate(ang);
+  ctx.beginPath();
+  ctx.fillStyle = 'rgba(255,255,255,0.7)';
+  ctx.moveTo(0, 0);
+  ctx.lineTo(-10, -6);
+  ctx.lineTo(-10, 6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawConfetti() {
+  confetti.forEach(c => {
+    const a = Math.max(0, c.life / c.maxLife);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.translate(c.x, c.y);
+    ctx.rotate(c.rot);
+    ctx.fillStyle = c.color;
+    ctx.fillRect(-c.size / 2, -c.size / 2, c.size, c.size * 0.6);
+    ctx.restore();
+  });
+}
+
+function drawHud() {
+  ctx.save();
+
+  // スコアパネル
+  const panelW = W * 0.34;
+  const panelH = H * 0.07;
+  ctx.fillStyle = 'rgba(10,15,30,0.55)';
+  roundRect(W * 0.03, H * 0.02, panelW, panelH, panelH / 2);
+  ctx.fill();
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = 'rgba(255,202,40,0.5)';
+  roundRect(W * 0.03, H * 0.02, panelW, panelH, panelH / 2);
+  ctx.stroke();
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#ffd54f';
+  ctx.font = `bold ${Math.floor(H * 0.028)}px Arial, sans-serif`;
+  ctx.fillText('SCORE', W * 0.055, H * 0.045);
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.floor(H * 0.032)}px Arial, sans-serif`;
+  ctx.fillText(score, W * 0.055, H * 0.077);
+
+  if (combo > 1) {
+    const pulse = 1 + Math.sin(frame * 0.25) * 0.08;
+    ctx.save();
+    ctx.translate(W * 0.055 + panelW * 0.62, H * 0.055);
+    ctx.scale(pulse, pulse);
+    ctx.fillStyle = '#66ff99';
+    ctx.shadowColor = '#66ff99';
+    ctx.shadowBlur = 10;
+    ctx.font = `bold ${Math.floor(H * 0.03)}px Arial, sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.fillText('x' + combo, 0, 0);
+    ctx.restore();
+  }
+
+  // ライフ表示（右上）
+  ctx.textAlign = 'right';
+  const r = H * 0.015;
+  for (let i = 0; i < START_LIVES; i++) {
+    const cx = W * 0.97 - i * (r * 2.8);
+    const cy = H * 0.05;
+    ctx.beginPath();
+    ctx.fillStyle = i < lives ? '#ffd54f' : 'rgba(255,255,255,0.2)';
+    if (i < lives) {
+      ctx.shadowColor = '#ffd54f';
+      ctx.shadowBlur = 8;
+    }
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+  ctx.restore();
+}
+
+function drawPopText() {
+  if (!popText) return;
+  const t = 1 - popText.life / popText.maxLife;
+  const scale = t < 0.25 ? (0.6 + (t / 0.25) * 0.5) : 1;
+  const a = Math.max(0, popText.life / popText.maxLife);
+  const riseY = popText.y - t * H * 0.06;
+
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.translate(popText.x, riseY);
+  ctx.scale(scale, scale);
+  ctx.textAlign = 'center';
+  ctx.lineWidth = Math.max(3, H * 0.008);
+  ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillStyle = popText.color;
+  ctx.font = `bold ${Math.floor(H * 0.06)}px Arial, sans-serif`;
+  ctx.strokeText(popText.text, 0, 0);
+  ctx.fillText(popText.text, 0, 0);
+  ctx.restore();
+}
+
+function drawPanel(x, y, w, h, r) {
+  ctx.save();
+  ctx.shadowColor = 'rgba(127,220,255,0.35)';
+  ctx.shadowBlur = 22;
+  const grad = ctx.createLinearGradient(x, y, x, y + h);
+  grad.addColorStop(0, 'rgba(18,28,48,0.95)');
+  grad.addColorStop(1, 'rgba(8,14,26,0.95)');
+  ctx.fillStyle = grad;
+  roundRect(x, y, w, h, r);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(127,220,255,0.55)';
+  roundRect(x, y, w, h, r);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawGradientText(text, x, y, size, colorA, colorB) {
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.font = `bold ${size}px Arial, sans-serif`;
+  const grad = ctx.createLinearGradient(x - size, y, x + size, y);
+  grad.addColorStop(0, colorA);
+  grad.addColorStop(1, colorB);
+  ctx.fillStyle = grad;
+  ctx.shadowColor = colorA;
+  ctx.shadowBlur = 14;
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+function drawTitleScreen() {
+  const panelW = Math.min(W * 0.82, 460);
+  const panelH = H * 0.5;
+  const panelX = W / 2 - panelW / 2;
+  const panelY = H * 0.22;
+
+  drawPanel(panelX, panelY, panelW, panelH, 26);
+
+  drawGradientText('TARGET TOSS', W / 2, panelY + panelH * 0.26, Math.floor(H * 0.045), '#7fdcff', '#66ff99');
+  drawGradientText('WIND MASTER', W / 2, panelY + panelH * 0.38, Math.floor(H * 0.035), '#ffd54f', '#ff8a65');
+
+  ctx.textAlign = 'center';
+  ctx.font = `${Math.floor(H * 0.023)}px Arial, sans-serif`;
+  ctx.fillStyle = '#dbe9ff';
+  ctx.fillText('FLICK THE BALL UP TO THE TARGET', W / 2, panelY + panelH * 0.5);
+  ctx.fillText('READ THE WIND!', W / 2, panelY + panelH * 0.58);
+
+  ctx.font = `bold ${Math.floor(H * 0.026)}px Arial, sans-serif`;
+  ctx.fillStyle = '#66ff99';
+  ctx.fillText('BEST: ' + bestScore, W / 2, panelY + panelH * 0.7);
+
+  const btnW = panelW * 0.55;
+  const btnH = panelH * 0.16;
+  const btnX = W / 2 - btnW / 2;
+  const btnY = panelY + panelH * 0.8;
+  const pulse = 1 + Math.sin(frame * 0.08) * 0.03;
+
+  ctx.save();
+  ctx.translate(W / 2, btnY + btnH / 2);
+  ctx.scale(pulse, pulse);
+  ctx.translate(-(W / 2), -(btnY + btnH / 2));
+
+  ctx.shadowColor = 'rgba(66,165,245,0.6)';
+  ctx.shadowBlur = 18;
+  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+  btnGrad.addColorStop(0, '#5ec8ff');
+  btnGrad.addColorStop(1, '#1565c0');
+  ctx.fillStyle = btnGrad;
+  roundRect(btnX, btnY, btnW, btnH, btnH / 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.floor(H * 0.03)}px Arial, sans-serif`;
+  ctx.fillText('START', W / 2, btnY + btnH * 0.66);
+  ctx.restore();
+}
+
+function drawGameOverScreen() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, W, H);
+
+  const panelW = Math.min(W * 0.82, 460);
+  const panelH = H * 0.48;
+  const panelX = W / 2 - panelW / 2;
+  const panelY = H * 0.26;
+
+  drawPanel(panelX, panelY, panelW, panelH, 26);
+
+  drawGradientText('GAME OVER', W / 2, panelY + panelH * 0.24, Math.floor(H * 0.045), '#ff8a80', '#ff5252');
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#cfd8e3';
+  ctx.font = `${Math.floor(H * 0.025)}px Arial, sans-serif`;
+  ctx.fillText('SCORE', W / 2, panelY + panelH * 0.42);
+
+  ctx.font = `bold ${Math.floor(H * 0.07)}px Arial, sans-serif`;
+  ctx.fillStyle = '#ffd54f';
+  ctx.fillText(score, W / 2, panelY + panelH * 0.58);
+
+  ctx.font = `${Math.floor(H * 0.021)}px Arial, sans-serif`;
+  ctx.fillStyle = '#9aa7b8';
+  ctx.fillText('BEST: ' + bestScore, W / 2, panelY + panelH * 0.68);
+
+  const btnW = panelW * 0.62;
+  const btnH = panelH * 0.16;
+  const btnX = W / 2 - btnW / 2;
+  const btnY = panelY + panelH * 0.78;
+
+  const ready = frame - gameOverFrame > 8;
+  ctx.save();
+  if (ready) {
+    ctx.shadowColor = 'rgba(102,187,106,0.55)';
+    ctx.shadowBlur = 16;
+  }
+  const btnGrad = ctx.createLinearGradient(btnX, btnY, btnX, btnY + btnH);
+  if (ready) {
+    btnGrad.addColorStop(0, '#81c784');
+    btnGrad.addColorStop(1, '#2e7d32');
+  } else {
+    btnGrad.addColorStop(0, '#555');
+    btnGrad.addColorStop(1, '#333');
+  }
+  ctx.fillStyle = btnGrad;
+  roundRect(btnX, btnY, btnW, btnH, btnH / 2);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${Math.floor(H * 0.028)}px Arial, sans-serif`;
+  ctx.fillText('TAP TO RETRY', W / 2, btnY + btnH * 0.65);
+}
+
+function draw() {
+  ctx.save();
+
+  if (shakeTimer > 0) {
+    const mag = SHAKE_MAGNITUDE * (shakeTimer / SHAKE_DURATION);
+    ctx.translate((Math.random() - 0.5) * mag, (Math.random() - 0.5) * mag);
+  }
+
+  drawBackground();
+  drawTarget();
+  drawAimGuide();
+  drawBallTrail();
+  drawBall();
+  drawConfetti();
+  drawPopText();
+
+  if (state === STATE.PLAYING) {
+    drawWindIndicator();
+    drawHud();
+  } else if (state === STATE.TITLE) {
+    drawWindIndicator();
+    drawTitleScreen();
+  } else if (state === STATE.GAMEOVER) {
+    drawWindIndicator();
+    drawHud();
+    drawGameOverScreen();
+  }
+
+  ctx.restore();
+}
+
+// ---------- メインループ ----------
+let lastTime = performance.now();
+const TARGET_STEP = 1000 / 60;
+
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (paused) { lastTime = now; return; }
+  const delta = now - lastTime;
+  if (delta < TARGET_STEP - 2) return;
+  lastTime = now;
+  update();
+  draw();
+}
+
+// ---------- 起動処理 ----------
+function initGameLoop() {
+  draw();
+  // ① SDKの初期化完了通知（必須 / YouTube Playables）
+  window.parent.postMessage({ type: 'firstFrameReady' }, '*');
+  requestAnimationFrame(loop);
+}
+
+// Playgama Bridge初期化（30秒タイムアウト対策として起動直後・最速位置で実行）
+document.addEventListener('DOMContentLoaded', async () => {
+  try {
+    if (typeof playgama !== 'undefined' && playgama.bridge && playgama.bridge.initialize) {
+      await playgama.bridge.initialize();
+      console.log('Playgama Bridge initialized successfully.');
+    } else {
+      console.log('Playgama Bridge not present (standalone/local run).');
+    }
+  } catch (error) {
+    console.error('Playgama initialization failed:', error);
+  } finally {
+    // ローカルデバッグ・SDK未検出時もフォールバックでゲームを起動
+    initGameLoop();
+  }
+});
+</script>
+</body>
+</html>
